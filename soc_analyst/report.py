@@ -1,99 +1,140 @@
-"""Outputs: an HTML incident queue and one Markdown incident report per incident."""
+"""Outputs: an HTML incident queue and one Markdown incident report per incident.
+
+The HTML is styled like a printed case log: paper background, ink text,
+one accent colour per priority, monospace for anything that came from a log.
+"""
 
 from __future__ import annotations
 
 import html
+import re
 from datetime import datetime, timezone
 
-VERDICT_STYLE = {
-    "true_positive": ("#ff4d6d", "True positive"),
-    "needs_investigation": ("#f4c430", "Needs investigation"),
-    "benign_true_positive": ("#4cc9f0", "Benign (authorized)"),
-    "false_positive": ("#5bd68a", "False positive"),
+VERDICT_LABEL = {
+    "true_positive": "Confirmed attack",
+    "needs_investigation": "Needs a human",
+    "benign_true_positive": "Authorized activity",
+    "false_positive": "False alarm",
 }
-PRIORITY_COLOR = {"P1": "#ff4d6d", "P2": "#ff8c42", "P3": "#f4c430", "P4": "#4cc9f0"}
-LEVEL_COLOR = {"critical": "#ff4d6d", "high": "#ff8c42", "medium": "#f4c430", "low": "#4cc9f0",
-               "informational": "#8d99ae"}
+PRIORITY_INK = {"P1": "#a4161a", "P2": "#b5651d", "P3": "#7d6e1c", "P4": "#3d6b7a"}
+LEVEL_INK = {"critical": "#a4161a", "high": "#b5651d", "medium": "#7d6e1c", "low": "#3d6b7a",
+             "informational": "#77736a"}
 
 CSS = """
-*{box-sizing:border-box}body{margin:0;background:#0b1220;color:#dbe4f3;font:14px/1.55 -apple-system,Segoe UI,Roboto,sans-serif}
-main{max-width:1100px;margin:0 auto;padding:28px 20px 60px}h1{margin:0;color:#fff;font-size:26px}
-h2{color:#fff;font-size:17px;margin:0}h3{color:#c4d0e4;font-size:13px;text-transform:uppercase;letter-spacing:.6px;margin:18px 0 6px}
-.sub{color:#8a9bb8;margin-top:4px}.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin:22px 0}
-.kpi{background:#121b2e;border:1px solid #1f2b45;border-radius:10px;padding:14px 16px}.kpi b{display:block;font-size:28px;color:#fff}
-.kpi span{color:#8a9bb8;font-size:12px;text-transform:uppercase;letter-spacing:.6px}
-.inc{background:#121b2e;border:1px solid #1f2b45;border-left:5px solid var(--c);border-radius:10px;padding:18px 20px;margin:16px 0}
-.head{display:flex;gap:10px;align-items:center;flex-wrap:wrap}.tag{padding:2px 9px;border-radius:10px;font-size:11px;font-weight:700;color:#0b1220}
-.ghost{background:#1f2b45;color:#c4d0e4}.muted{color:#8a9bb8}.summary{font-size:15px;color:#fff;margin:12px 0 4px}
-pre{white-space:pre-wrap;background:#0b1220;border:1px solid #1f2b45;border-radius:8px;padding:12px;font:12px/1.6 Consolas,monospace;color:#c4d0e4;margin:0}
-ol,ul{margin:4px 0;padding-left:22px}.warn{background:#2b2410;border:1px solid #6b5a1a;color:#ffe08a;border-radius:8px;padding:10px 12px;margin-top:12px}
-.danger{background:#2a1420;border:1px solid #7a2a3d;color:#ffb3c1;border-radius:8px;padding:10px 12px;margin-top:12px}
-details{margin-top:12px}summary{cursor:pointer;color:#7fb8ff}table{width:100%;border-collapse:collapse;font-size:12px;margin-top:8px}
-th,td{text-align:left;padding:6px 8px;border-bottom:1px solid #1f2b45;vertical-align:top}th{color:#8a9bb8}
-code{font-family:Consolas,monospace;color:#c4d0e4;word-break:break-all}.chips span{display:inline-block;background:#1f2b45;border-radius:4px;padding:1px 7px;margin:2px 4px 2px 0;font-size:12px}
-a{color:#7fb8ff}footer{margin-top:40px;color:#5d6d8a;font-size:12px}
+:root{--paper:#f4f1ea;--ink:#23211d;--faint:#77736a;--rule:#d9d3c5;--mono:ui-monospace,"Cascadia Mono",Consolas,"Liberation Mono",monospace}
+*{box-sizing:border-box}
+body{margin:0;background:var(--paper);color:var(--ink);font:15px/1.6 Charter,"Bitstream Charter","Sitka Text",Cambria,Georgia,serif}
+main{max-width:960px;margin:0 auto;padding:48px 28px 80px}
+.kicker{font:12px var(--mono);letter-spacing:.12em;text-transform:uppercase;color:var(--faint)}
+h1{font-size:40px;font-weight:600;margin:6px 0 4px;letter-spacing:-.01em}
+.lede{color:var(--faint);margin:0 0 26px;max-width:640px}
+.tally{font:13px var(--mono);border-top:2px solid var(--ink);border-bottom:1px solid var(--rule);padding:10px 0;margin-bottom:8px;display:flex;flex-wrap:wrap;gap:6px 28px}
+.tally b{font-weight:700}
+.case{display:grid;grid-template-columns:150px 1fr;gap:28px;border-bottom:1px solid var(--rule);padding:34px 0}
+.side{font-family:var(--mono);font-size:12px;color:var(--faint)}
+.side .id{color:var(--ink);font-size:13px;font-weight:700}
+.side .pri{font-size:44px;line-height:1;font-weight:700;margin:10px 0 4px}
+.side .v{color:var(--ink);font-weight:700}
+.side .v:before{content:"";display:inline-block;width:8px;height:8px;margin-right:6px;background:currentColor;vertical-align:1px}
+h2{font-size:22px;line-height:1.3;margin:0 0 6px;font-weight:600}
+.meta{font:12px var(--mono);color:var(--faint);margin-bottom:14px}
+.summary{font-size:17px;margin:0 0 6px}
+h3{font:11px var(--mono);letter-spacing:.14em;text-transform:uppercase;color:var(--faint);margin:26px 0 8px;font-weight:400}
+.note{border-left:3px solid #b5651d;padding:2px 0 2px 14px;margin:16px 0;font-style:italic}
+.note b{font-style:normal;font:11px var(--mono);letter-spacing:.1em;text-transform:uppercase;color:#b5651d;display:block}
+.evidence{border:1.5px dashed #a4161a;padding:12px 14px;margin:16px 0;background:#fbf6f2}
+.evidence b{font:11px var(--mono);letter-spacing:.1em;text-transform:uppercase;color:#a4161a}
+.evidence q{display:block;font:13px var(--mono);margin-top:6px;quotes:none;word-break:break-word}
+table{border-collapse:collapse;width:100%;font-size:14px}
+td,th{padding:5px 10px 5px 0;vertical-align:top;text-align:left}
+.tl td:first-child{font:12px var(--mono);color:var(--faint);white-space:nowrap;width:70px;padding-top:7px}
+.tl td.src{font:11px var(--mono);text-transform:uppercase;color:var(--faint);width:64px;padding-top:8px}
+.tl tr+tr td{border-top:1px dotted var(--rule)}
+ol.steps{list-style:none;counter-reset:s;padding:0;margin:0}
+ol.steps li{counter-increment:s;padding-left:38px;position:relative;margin:4px 0}
+ol.steps li:before{content:counter(s,decimal-leading-zero);position:absolute;left:0;font:12px var(--mono);color:var(--faint);top:3px}
+ul{margin:0;padding-left:18px}
+.tags{font:12px var(--mono)}.tags span{display:inline-block;border:1px solid var(--rule);padding:0 6px;margin:0 6px 6px 0}
+a{color:inherit;text-decoration-color:var(--faint);text-underline-offset:2px}
+details{margin-top:20px;font-size:14px}summary{cursor:pointer;font:12px var(--mono);color:var(--faint)}
+.raw th{font:11px var(--mono);text-transform:uppercase;color:var(--faint);border-bottom:1px solid var(--ink)}
+.raw td{border-bottom:1px solid var(--rule);font-size:13px}.raw code{font:12px var(--mono);word-break:break-all}
+footer{margin-top:36px;font:12px var(--mono);color:var(--faint)}
+@media(max-width:720px){.case{grid-template-columns:1fr;gap:10px}.side .pri{font-size:30px}h1{font-size:30px}}
 """
+
+_LINE = re.compile(r"^(\d\d:\d\d(?::\d\d)?)\s+(?:\[(\w+)\]\s+)?(.*)$")
 
 
 def _e(v) -> str:
     return html.escape(str(v))
 
 
-def _tag(text, color) -> str:
-    return f"<span class='tag' style='background:{color}'>{_e(text)}</span>"
+def _timeline(narrative: str) -> str:
+    """Offline narratives are one event per line ('HH:MM:SS [src] text'); show them as a table.
+    Free-form AI prose is shown as paragraphs."""
+    lines = [l.strip() for l in narrative.splitlines() if l.strip()]
+    parsed = [_LINE.match(l) for l in lines]
+    if lines and all(parsed):
+        rows = "".join(f"<tr><td>{_e(m[1][:5])}</td><td class='src'>{_e(m[2] or '')}</td><td>{_e(m[3])}</td></tr>"
+                       for m in parsed)
+        return f"<table class='tl'>{rows}</table>"
+    return "".join(f"<p>{_e(l)}</p>" for l in lines)
 
 
-def render_html(results, title="AI SOC Analyst: Incident Queue") -> str:
+def render_html(results, title="Incident Queue") -> str:
     n_alerts = sum(len(r.incident.alerts) for r in results)
-    tp = sum(1 for r in results if r.triage.verdict == "true_positive")
-    p1 = sum(1 for r in results if r.triage.priority == "P1")
+    confirmed = sum(1 for r in results if r.triage.verdict == "true_positive")
+    human = sum(1 for r in results if r.triage.verdict == "needs_investigation")
     engines = sorted({r.engine for r in results}) or ["-"]
     tokens = sum(r.usage.get("input_tokens", 0) + r.usage.get("output_tokens", 0) for r in results)
-    now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    day = min((r.incident.start for r in results), default=datetime.now(timezone.utc))
+    now = datetime.now(timezone.utc).strftime("%d %b %Y %H:%M UTC")
 
     out = [f"<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' "
            f"content='width=device-width,initial-scale=1'><title>{_e(title)}</title><style>{CSS}</style></head><body><main>",
-           f"<h1>🤖 {_e(title)}</h1><div class='sub'>Triaged by {_e(', '.join(engines))} · generated {now}</div>"]
-    kpis = [(n_alerts, "alerts in"), (len(results), "incidents out"), (tp, "true positives"), (p1, "P1 incidents"),
-            (f"{n_alerts / max(len(results), 1):.0f}x", "noise reduction")]
+           f"<div class='kicker'>SOC case log · {day:%d %b %Y}</div><h1>{_e(title)}</h1>",
+           f"<p class='lede'>Alerts from the detection lab, grouped into incidents and triaged "
+           f"({_e(', '.join(engines))}). Highest priority first. Nothing here is closed without a person signing off.</p>"]
+    tally = [f"<span><b>{n_alerts}</b> alerts in</span>", f"<span><b>{len(results)}</b> incidents out</span>",
+             f"<span><b>{confirmed}</b> confirmed attack{'s' if confirmed != 1 else ''}</span>",
+             f"<span><b>{human}</b> waiting on a human</span>"]
     if tokens:
-        kpis.append((f"{tokens:,}", "AI tokens used"))
-    out.append("<div class='kpis'>" + "".join(f"<div class='kpi'><b>{_e(v)}</b><span>{_e(k)}</span></div>"
-                                                for v, k in kpis) + "</div>")
+        tally.append(f"<span><b>{tokens:,}</b> tokens</span>")
+    out.append("<div class='tally'>" + "".join(tally) + "</div>")
 
     order = {"P1": 0, "P2": 1, "P3": 2, "P4": 3}
     for r in sorted(results, key=lambda r: (order[r.triage.priority], r.incident.start)):
         t, inc = r.triage, r.incident
-        vcolor, vlabel = VERDICT_STYLE[t.verdict]
-        out.append(f"<div class='inc' style='--c:{PRIORITY_COLOR[t.priority]}'><div class='head'>"
-                   f"{_tag(t.priority, PRIORITY_COLOR[t.priority])}{_tag(vlabel, vcolor)}"
-                   f"<span class='tag ghost'>confidence: {_e(t.confidence)}</span>"
-                   f"<h2>{_e(inc.id)} · {_e(t.title)}</h2></div>"
-                   f"<div class='muted'>{inc.start:%Y-%m-%d %H:%M} to {inc.end:%H:%M} UTC · {len(inc.alerts)} alerts · "
-                   f"{_e(', '.join(inc.sources))} · triaged by {_e(r.engine)}</div>"
-                   f"<p class='summary'>{_e(t.summary)}</p>")
+        ink = PRIORITY_INK[t.priority]
+        out.append(f"<section class='case'><div class='side'><div class='id'>{_e(inc.id)}</div>"
+                   f"<div class='pri' style='color:{ink}'>{_e(t.priority)}</div>"
+                   f"<div class='v' style='color:{ink}'><span style='color:var(--ink)'>{_e(VERDICT_LABEL[t.verdict])}</span></div>"
+                   f"<div>confidence: {_e(t.confidence)}</div><div>{len(inc.alerts)} alert{'s' if len(inc.alerts) != 1 else ''}</div>"
+                   f"<div>by {_e(r.engine)}</div></div><div>")
+        out.append(f"<h2>{_e(t.title)}</h2><div class='meta'>{inc.start:%d %b %H:%M} to {inc.end:%H:%M} UTC · "
+                   f"{_e(' / '.join(inc.sources))}</div><p class='summary'>{_e(t.summary)}</p>")
         for note in r.guardrail_notes:
-            out.append(f"<div class='warn'>🛡️ Guardrail: {_e(note)}</div>")
-        if r.injection_findings:
-            items = "".join(f"<li><b>{_e(f['title'])}</b>: {_e(f['reason'])}: <code>{_e(f['match'])}</code></li>"
-                            for f in r.injection_findings)
-            out.append(f"<div class='danger'>⚠️ Possible prompt injection in the log data:<ul>{items}</ul></div>")
-        out.append(f"<h3>What happened</h3><pre>{_e(t.attack_narrative)}</pre>")
-        out.append("<h3>Recommended actions</h3><ol>" + "".join(f"<li>{_e(a)}</li>" for a in t.recommended_actions) + "</ol>")
+            out.append(f"<div class='note'><b>Guardrail</b>{_e(note)}</div>")
+        for f in r.injection_findings:
+            out.append(f"<div class='evidence'><b>Possible prompt injection · {_e(f['title'])}</b>"
+                       f"<div>{_e(f['reason'].capitalize())}:</div><q>{_e(f['match'])}</q></div>")
+        out.append(f"<h3>What happened</h3>{_timeline(t.attack_narrative)}")
+        out.append("<h3>What to do</h3><ol class='steps'>" + "".join(f"<li>{_e(a)}</li>" for a in t.recommended_actions) + "</ol>")
         if t.open_questions:
-            out.append("<h3>Questions for the analyst</h3><ul>" + "".join(f"<li>{_e(q)}</li>" for q in t.open_questions) + "</ul>")
-        out.append("<h3>Affected</h3><div class='chips'>" + "".join(f"<span>{_e(x)}</span>" for x in t.affected_entities)
-                   + "</div><h3>MITRE ATT&amp;CK</h3><div class='chips'>"
+            out.append("<h3>Still to check</h3><ul>" + "".join(f"<li>{_e(q)}</li>" for q in t.open_questions) + "</ul>")
+        out.append("<h3>Involved</h3><div class='tags'>" + "".join(f"<span>{_e(x)}</span>" for x in t.affected_entities)
+                   + "</div><h3>ATT&amp;CK</h3><div class='tags'>"
                    + "".join(f"<span><a href='https://attack.mitre.org/techniques/{_e(x.replace('.', '/'))}/' "
                              f"target='_blank' rel='noopener'>{_e(x)}</a></span>" for x in t.mitre_techniques) + "</div>")
-        out.append(f"<h3>Analyst notes</h3><p>{_e(t.analyst_notes)}</p>")
-        rows = "".join(f"<tr><td>{a.first_seen:%H:%M:%S}</td><td>{_tag(a.level, LEVEL_COLOR.get(a.level, '#8d99ae'))}</td>"
-                       f"<td>{_e(a.source)}</td><td>{_e(a.title)}</td><td><code>{_e(a.detail)}</code></td></tr>"
+        out.append(f"<h3>Notes</h3><p>{_e(t.analyst_notes)}</p>")
+        rows = "".join(f"<tr><td>{a.first_seen:%H:%M:%S}</td><td style='color:{LEVEL_INK.get(a.level, '#77736a')}'>"
+                       f"{_e(a.level)}</td><td>{_e(a.source)}</td><td>{_e(a.title)}</td><td><code>{_e(a.detail)}</code></td></tr>"
                        for a in inc.alerts)
-        out.append(f"<details><summary>Show the {len(inc.alerts)} source alerts</summary><table><tr><th>Time</th>"
-                   f"<th>Severity</th><th>Source</th><th>Alert</th><th>Detail</th></tr>{rows}</table></details></div>")
-    out.append("<footer>AI SOC Analyst · AI output is a recommendation; a human makes the final call. "
-               "Guardrails stop the AI from closing critical incidents on its own.</footer></main></body></html>")
+        out.append(f"<details><summary>raw alerts ({len(inc.alerts)})</summary><table class='raw'><tr><th>Time</th>"
+                   f"<th>Level</th><th>Source</th><th>Alert</th><th>Detail</th></tr>{rows}</table></details></div></section>")
+    out.append(f"<footer>soc-analyst 1.0 · built {now} · verdicts are suggestions, a person makes the call</footer>"
+               "</main></body></html>")
     return "".join(out)
 
 
@@ -102,7 +143,7 @@ def render_markdown(r) -> str:
     lines = [
         f"# {inc.id}: {t.title}", "",
         "| | |", "|---|---|",
-        f"| **Verdict** | {VERDICT_STYLE[t.verdict][1]} |",
+        f"| **Verdict** | {VERDICT_LABEL[t.verdict]} |",
         f"| **Priority** | {t.priority} |",
         f"| **Confidence** | {t.confidence} |",
         f"| **Time window** | {inc.start:%Y-%m-%d %H:%M} to {inc.end:%Y-%m-%d %H:%M} UTC |",
@@ -117,11 +158,11 @@ def render_markdown(r) -> str:
         lines += ["## Possible prompt injection in log data", ""] + [
             f"- **{f['title']}**: {f['reason']} (`{f['match']}`)" for f in r.injection_findings] + [""]
     lines += ["## What happened", "", "```", t.attack_narrative, "```", "",
-              "## Recommended actions", ""] + [f"{i}. {a}" for i, a in enumerate(t.recommended_actions, 1)] + [""]
-    lines += ["## Questions for the analyst", ""] + [f"- {q}" for q in t.open_questions] + [""]
-    lines += ["## Affected entities", "", ", ".join(f"`{x}`" for x in t.affected_entities), "",
+              "## What to do", ""] + [f"{i}. {a}" for i, a in enumerate(t.recommended_actions, 1)] + [""]
+    lines += ["## Still to check", ""] + [f"- {q}" for q in t.open_questions] + [""]
+    lines += ["## Involved", "", ", ".join(f"`{x}`" for x in t.affected_entities), "",
               "## MITRE ATT&CK", "", ", ".join(t.mitre_techniques), "",
-              "## Analyst notes", "", t.analyst_notes, "",
+              "## Notes", "", t.analyst_notes, "",
               "## Source alerts", "", "| Time (UTC) | Severity | Source | Alert | Detail |", "|---|---|---|---|---|"]
     lines += [f"| {a.first_seen:%H:%M:%S} | {a.level} | {a.source} | {a.title} | "
               f"{a.detail.replace('|', '/')[:100]} |" for a in inc.alerts]
