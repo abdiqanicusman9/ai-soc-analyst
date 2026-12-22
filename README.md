@@ -1,4 +1,4 @@
-# soc-analyst
+# ai-soc-analyst
 
 ![tests](https://github.com/abdiqanicusman9/ai-soc-analyst/actions/workflows/tests.yml/badge.svg)
 
